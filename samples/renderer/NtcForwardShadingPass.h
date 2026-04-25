@@ -44,6 +44,8 @@ protected:
         NtcMode ntcMode = NtcMode::InferenceOnSample;
         bool useSTF = false;
         bool useNtcMaterial = false;
+        bool reducedOutput = false;
+        bool useSmallModel = false;
 
         bool operator==(PipelineKey const& other) const
         {
@@ -56,7 +58,9 @@ protected:
                    hasDepthPrepass == other.hasDepthPrepass &&
                    ntcMode == other.ntcMode &&
                    useSTF == other.useSTF &&
-                   useNtcMaterial == other.useNtcMaterial;
+                   useNtcMaterial == other.useNtcMaterial &&
+                   reducedOutput == other.reducedOutput &&
+                   useSmallModel == other.useSmallModel;
         }
 
         bool operator!=(PipelineKey const& other) const
@@ -79,6 +83,8 @@ protected:
             nvrhi::hash_combine(hash, s.hasDepthPrepass);
             nvrhi::hash_combine(hash, uint32_t(s.ntcMode));
             nvrhi::hash_combine(hash, s.useSTF);
+            nvrhi::hash_combine(hash, s.reducedOutput);
+            nvrhi::hash_combine(hash, s.useSmallModel);
             return hash;
         }
     };
@@ -104,6 +110,7 @@ protected:
     nvrhi::BindingLayoutHandle m_inputBindingLayout;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSets;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsFloat16;
+    std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsSmall;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsCoopVec;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsFeedback;
     std::unordered_map<const donut::engine::BufferGroup*, nvrhi::BindingSetHandle> m_inputBindingSets;
@@ -117,6 +124,7 @@ protected:
     nvrhi::GraphicsPipelineHandle GetOrCreatePipeline(PipelineKey key, nvrhi::IFramebuffer* framebuffer);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSet(NtcMaterial const* material);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetFloat16(NtcMaterial const* material);
+    nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetSmall(NtcMaterial const* material);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetCoopVec(NtcMaterial const* material);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetFeedback(NtcMaterial const* material);
     nvrhi::BindingSetHandle CreateInputBindingSet(const donut::engine::BufferGroup* bufferGroup);
@@ -155,7 +163,8 @@ public:
         dm::float3 ambientColorBottom);
 
     void PreparePass(Context& context, nvrhi::ICommandList* commandList, uint32_t frameIndex,
-        bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold);
+        bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold,
+        bool reducedOutput = false);
 
     // IGeometryPass implementation
 

@@ -1342,6 +1342,185 @@ static bool CreateFloat16WeightBuffer(
     return true;
 }
 
+#pragma pack(push, 1)
+struct SmallNtcBinHeader
+{
+    uint32_t magic;
+    uint32_t imageWidth;
+    uint32_t imageHeight;
+    uint32_t numChannels;
+    uint32_t numColorMips;
+    uint32_t validChannelMask;
+    uint32_t channelColorSpaces;
+    uint32_t latentWidth;
+    uint32_t latentHeight;
+    uint32_t latentArraySize;
+    uint32_t latentMipLevels;
+    uint32_t fp16WeightsSize;
+    uint32_t numFeatures;
+    uint32_t gridSizeScale;
+    uint32_t reserved[2];
+};
+#pragma pack(pop)
+
+static constexpr int SMALL_INPUT = 48;
+static constexpr int SMALL_HIDDEN0 = 32;
+static constexpr int SMALL_HIDDEN1 = 32;
+static constexpr int SMALL_OUTPUT = 16;
+
+static void ShuffleSmallOutputLayer(std::vector<uint8_t>& weightData, MaterialChannelMap const& channelMap)
+{
+    int const inCh = SMALL_HIDDEN1;
+    int const outCh = SMALL_OUTPUT;
+    size_t const layer0Size = SMALL_HIDDEN0 * 4 + SMALL_HIDDEN0 * SMALL_INPUT * 2;
+    size_t const layer1Size = SMALL_HIDDEN1 * 4 + SMALL_HIDDEN1 * SMALL_HIDDEN0 * 2;
+    size_t const lastLayerOffset = layer0Size + layer1Size;
+    size_t const biasBytes = outCh * 4;
+    size_t const weightBytes = outCh * inCh * 2;
+
+    uint8_t* biasPtr = weightData.data() + lastLayerOffset;
+    uint8_t* wPtr = biasPtr + biasBytes;
+
+    std::vector<uint8_t> origBias(biasPtr, biasPtr + biasBytes);
+    std::vector<uint8_t> origWeights(wPtr, wPtr + weightBytes);
+
+    std::memset(biasPtr, 0, biasBytes);
+    std::memset(wPtr, 0, weightBytes);
+
+    for (int dest = 0; dest < outCh; dest++)
+    {
+        ntc::ShuffleSource const& src = channelMap.swizzle[dest];
+        if (src.type == ntc::ShuffleSourceType::Channel && src.channelIndex < outCh)
+        {
+            int s = src.channelIndex;
+            std::memcpy(biasPtr + dest * 4, origBias.data() + s * 4, 4);
+            std::memcpy(wPtr + dest * inCh * 2, origWeights.data() + s * inCh * 2, inCh * 2);
+        }
+        else if (src.type == ntc::ShuffleSourceType::Constant)
+        {
+            float cv = src.constantValue;
+            std::memcpy(biasPtr + dest * 4, &cv, 4);
+        }
+    }
+}
+
+static bool LoadSmallNtcBin(
+    nvrhi::IDevice* device,
+    std::filesystem::path const& binPath,
+    NtcMaterial& material,
+    MaterialChannelMap const& channelMap,
+    nvrhi::ICommandList* commandList)
+{
+    std::ifstream file(binPath, std::ios::binary | std::ios::ate);
+    if (!file.is_open())
+    {
+        log::warning("Small NTC bin not found: %s", binPath.string().c_str());
+        return false;
+    }
+
+    size_t fileSize = file.tellg();
+    file.seekg(0);
+
+    SmallNtcBinHeader header;
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (header.magic != 0x4E544353)
+        return false;
+
+    NtcColorMipConstants colorMips[NTC_MAX_MIPS];
+    file.read(reinterpret_cast<char*>(colorMips), sizeof(colorMips));
+
+    std::vector<uint8_t> weightData(header.fp16WeightsSize);
+    file.read(reinterpret_cast<char*>(weightData.data()), header.fp16WeightsSize);
+
+    ShuffleSmallOutputLayer(weightData, channelMap);
+
+    size_t latentDataSize = fileSize - sizeof(header) - sizeof(colorMips) - header.fp16WeightsSize;
+    std::vector<uint8_t> latentData(latentDataSize);
+    file.read(reinterpret_cast<char*>(latentData.data()), latentDataSize);
+
+    NtcTextureSetConstants constants = {};
+    for (uint32_t i = 0; i < NTC_MAX_MIPS; i++)
+        constants.colorMips[i] = colorMips[i];
+    constants.imageWidth = int(header.imageWidth);
+    constants.imageHeight = int(header.imageHeight);
+    constants.imageMips = int(header.numColorMips);
+
+    uint32_t shuffledColorSpaces = 0;
+    uint32_t shuffledValidMask = 0;
+    for (int dest = 0; dest < NTC_MAX_CHANNELS; dest++)
+    {
+        auto const& src = channelMap.swizzle[dest];
+        if (src.type == ntc::ShuffleSourceType::Channel && src.channelIndex < int(header.numChannels))
+        {
+            int s = src.channelIndex;
+            uint32_t cs = (header.channelColorSpaces >> (s * 2)) & 3;
+            shuffledColorSpaces |= cs << (dest * 2);
+            shuffledValidMask |= 1u << dest;
+        }
+        else if (src.type == ntc::ShuffleSourceType::Constant)
+        {
+            shuffledValidMask |= 1u << dest;
+        }
+    }
+    constants.validChannelMask = shuffledValidMask;
+    constants.channelColorSpaces = shuffledColorSpaces;
+
+    nvrhi::BufferDesc cbDesc = nvrhi::BufferDesc()
+        .setByteSize(sizeof(NtcTextureSetConstants))
+        .setIsConstantBuffer(true)
+        .setInitialState(nvrhi::ResourceStates::ConstantBuffer)
+        .setKeepInitialState(true)
+        .setDebugName(material.name + " small constants");
+    material.ntcConstantBufferSmall = device->createBuffer(cbDesc);
+
+    nvrhi::BufferDesc wDesc = nvrhi::BufferDesc()
+        .setByteSize(header.fp16WeightsSize)
+        .setCanHaveRawViews(true)
+        .setInitialState(nvrhi::ResourceStates::ShaderResource)
+        .setKeepInitialState(true)
+        .setDebugName(material.name + " small weights");
+    material.ntcWeightsBufferSmall = device->createBuffer(wDesc);
+
+    nvrhi::TextureDesc texDesc = nvrhi::TextureDesc()
+        .setDebugName(material.name + " small latents")
+        .setDimension(nvrhi::TextureDimension::Texture2DArray)
+        .setFormat(nvrhi::Format::BGRA4_UNORM)
+        .setWidth(header.latentWidth)
+        .setHeight(header.latentHeight)
+        .setArraySize(header.latentArraySize)
+        .setMipLevels(header.latentMipLevels)
+        .setInitialState(nvrhi::ResourceStates::Common)
+        .setKeepInitialState(true);
+    material.ntcLatentsTextureSmall = device->createTexture(texDesc);
+
+    commandList->open();
+    commandList->writeBuffer(material.ntcConstantBufferSmall, &constants, sizeof(constants));
+    commandList->writeBuffer(material.ntcWeightsBufferSmall, weightData.data(), header.fp16WeightsSize);
+
+    size_t latentOffset = 0;
+    uint32_t w = header.latentWidth;
+    uint32_t h = header.latentHeight;
+    for (uint32_t mip = 0; mip < header.latentMipLevels; mip++)
+    {
+        size_t rowPitch = w * 2;
+        for (uint32_t layer = 0; layer < header.latentArraySize; layer++)
+        {
+            commandList->writeTexture(material.ntcLatentsTextureSmall, layer, mip,
+                latentData.data() + latentOffset, rowPitch);
+            latentOffset += w * h * 2;
+        }
+        w = std::max(w >> 1, 1u);
+        h = std::max(h >> 1, 1u);
+    }
+
+    commandList->close();
+    device->executeCommandList(commandList);
+
+    material.hasSmallWeights = true;
+    log::info("Loaded small NTC bin: %s (%u bytes)", binPath.string().c_str(), uint32_t(fileSize));
+    return true;
+}
+
 bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFile,
     ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList)
 {
@@ -1511,6 +1690,10 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
             ntcMaterial->weightTypeCoopVec = previouslyLoadedMaterial->weightTypeCoopVec;
             ntcMaterial->hasCoopVecWeights = previouslyLoadedMaterial->hasCoopVecWeights;
             ntcMaterial->hasFloat16Weights = previouslyLoadedMaterial->hasFloat16Weights;
+            ntcMaterial->hasSmallWeights = previouslyLoadedMaterial->hasSmallWeights;
+            ntcMaterial->ntcConstantBufferSmall = previouslyLoadedMaterial->ntcConstantBufferSmall;
+            ntcMaterial->ntcWeightsBufferSmall = previouslyLoadedMaterial->ntcWeightsBufferSmall;
+            ntcMaterial->ntcLatentsTextureSmall = previouslyLoadedMaterial->ntcLatentsTextureSmall;
             ntcMaterial->baseOrDiffuseTexture = previouslyLoadedMaterial->baseOrDiffuseTexture;
             ntcMaterial->metalRoughOrSpecularTexture = previouslyLoadedMaterial->metalRoughOrSpecularTexture;
             ntcMaterial->normalTexture = previouslyLoadedMaterial->normalTexture;
@@ -1564,6 +1747,21 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
         // can be reused for On Load.
         bool loadedSuccessfully = PrepareMaterialForInferenceOnSample(dataStream, textureSetMetadata,
             *ntcMaterial, m_commandList);
+
+        if (loadedSuccessfully)
+        {
+            if (!ntcData.path.empty())
+            {
+                fs::path ntcPath(ntcData.path);
+                fs::path smallBinPath = ntcPath.parent_path() / (ntcPath.stem().string() + "_small.bin");
+                LoadSmallNtcBin(m_device, smallBinPath, *ntcMaterial, channelMap, m_commandList);
+            }
+            else
+            {
+                log::warning("Cannot load small NTC bin for '%s': ntcData.path is empty (inline data?)",
+                    ntcMaterial->name.c_str());
+            }
+        }
 
         // Transcode the material into raw color data or BCn (Inference On Load).
         // When Inference on Load is disabled, we still go through the materials and extract alpha mask channels,

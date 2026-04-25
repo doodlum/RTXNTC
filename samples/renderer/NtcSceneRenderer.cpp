@@ -293,6 +293,7 @@ private:
     std::string m_screenshotFileName;
     bool m_screenshotWithUI = true;
     bool m_useDepthPrepass = true;
+    bool m_reducedOutput = false;
     bool m_enableStochasticFeedback = true;
     float m_feedbackThreshold = 0.005f;
 
@@ -308,6 +309,7 @@ private:
         InferenceMathMode mathMode;
         bool depthPrepass;
         std::string name;
+        bool reducedOutput = false;
     };
     struct BenchmarkModeResult
     {
@@ -617,6 +619,7 @@ public:
         m_benchmarkConfigs.push_back({ InferenceMathMode::DP4A, true, "DP4A" });
         m_benchmarkConfigs.push_back({ InferenceMathMode::DP4AEmulated, true, "Emu_Baseline" });
         m_benchmarkConfigs.push_back({ InferenceMathMode::DP4AEmuFloat16, true, "Emu_Float16" });
+        m_benchmarkConfigs.push_back({ InferenceMathMode::DP4AEmuFloat16, true, "Emu_FP16_Reduced", true });
         if (hasCoopVec)
         {
             m_benchmarkConfigs.push_back({ InferenceMathMode::CoopVec, true, "CoopVec" });
@@ -638,6 +641,7 @@ public:
     {
         m_mathMode = config.mathMode;
         m_useDepthPrepass = config.depthPrepass;
+        m_reducedOutput = config.reducedOutput;
     }
 
     static const char* MathModeToString(InferenceMathMode mode)
@@ -997,7 +1001,8 @@ public:
             skyParameters.skyColor * skyParameters.brightness,
             skyParameters.groundColor * skyParameters.brightness);
         m_ntcForwardShadingPass->PreparePass(forwardContext, commandList, GetFrameIndex(),
-            m_useSTF, m_stfFilterMode, m_useDepthPrepass, m_ntcMode, m_mathMode, m_enableStochasticFeedback ? m_feedbackThreshold : 1.0f);
+            m_useSTF, m_stfFilterMode, m_useDepthPrepass, m_ntcMode, m_mathMode, m_enableStochasticFeedback ? m_feedbackThreshold : 1.0f,
+            m_reducedOutput);
 
         m_renderPassTimer.beginQuery(m_commandList);
 
@@ -1486,6 +1491,11 @@ public:
                 ImGui::SameLine();
                 if (ImGui::RadioButton("Emu FP16", m_mathMode == InferenceMathMode::DP4AEmuFloat16))
                     m_mathMode = InferenceMathMode::DP4AEmuFloat16;
+
+                bool isFP16 = m_mathMode == InferenceMathMode::DP4AEmuFloat16;
+                ImGui::BeginDisabled(!isFP16);
+                ImGui::Checkbox("Reduced Output (12ch)", &m_reducedOutput);
+                ImGui::EndDisabled();
             }
 
             bool effectiveUseSTF = (m_ntcMode == NtcMode::InferenceOnSample) ? true : m_useSTF;

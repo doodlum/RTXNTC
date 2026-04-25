@@ -24,6 +24,7 @@
     #include "compiled_shaders/NtcForwardShadingPass.dxil.h"
     #include "compiled_shaders/NtcForwardShadingPass_DP4AEmu.dxil.h"
     #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16.dxil.h"
+    #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16Small.dxil.h"
     #include "compiled_shaders/LegacyForwardShadingPass.dxil.h"
     #include "compiled_shaders/ForwardShadingPassFeedback.dxil.h"
     // This shader comes from Donut - see CMakeLists.txt that adds an include path to .../donut/shaders
@@ -35,6 +36,7 @@
     #include "compiled_shaders/NtcForwardShadingPass.spirv.h"
     #include "compiled_shaders/NtcForwardShadingPass_DP4AEmu.spirv.h"
     #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16.spirv.h"
+    #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16Small.spirv.h"
     #include "compiled_shaders/LegacyForwardShadingPass.spirv.h"
     // Comes from Donut, same as forward_vs_buffer_loads.dxil.h above
     #include "compiled_shaders/passes/forward_vs_buffer_loads.spirv.h"
@@ -94,9 +96,19 @@ nvrhi::ShaderHandle NtcForwardShadingPass::GetOrCreatePixelShader(PipelineKey ke
                         &defines, nvrhi::ShaderType::Pixel);
                     break;
                 case InferenceMathMode::DP4AEmuFloat16:
-                    pixelShader = m_shaderFactory->CreateStaticPlatformShader(
-                        DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_EmuFloat16),
-                        &defines, nvrhi::ShaderType::Pixel);
+                    defines.push_back({ "REDUCED_OUTPUT", key.reducedOutput ? "1" : "0" });
+                    if (key.useSmallModel)
+                    {
+                        pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                            DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_EmuFloat16Small),
+                            &defines, nvrhi::ShaderType::Pixel);
+                    }
+                    else
+                    {
+                        pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                            DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_EmuFloat16),
+                            &defines, nvrhi::ShaderType::Pixel);
+                    }
                     break;
                 default: // DP4A
                     pixelShader = m_shaderFactory->CreateStaticPlatformShader(
@@ -309,6 +321,31 @@ nvrhi::BindingSetHandle NtcForwardShadingPass::GetOrCreateMaterialBindingSetFloa
     return bindingSet;
 }
 
+nvrhi::BindingSetHandle NtcForwardShadingPass::GetOrCreateMaterialBindingSetSmall(NtcMaterial const* material)
+{
+    auto found = m_materialBindingSetsSmall.find(material);
+    if (found != m_materialBindingSetsSmall.end())
+        return found->second;
+
+    nvrhi::BindingSetDesc bindingSetDesc;
+    nvrhi::BindingSetHandle bindingSet;
+    bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_MATERIAL_CONSTANTS, material->materialConstants));
+    if (material->ntcConstantBufferSmall && material->ntcWeightsBufferSmall)
+    {
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_NTC_MATERIAL_CONSTANTS, material->ntcConstantBufferSmall));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(FORWARD_BINDING_NTC_LATENTS_TEXTURE, material->ntcLatentsTextureSmall));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::RawBuffer_SRV(FORWARD_BINDING_NTC_WEIGHTS_BUFFER, material->ntcWeightsBufferSmall));
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_materialBindingLayout);
+    }
+    else
+    {
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_emptyMaterialBindingLayout);
+    }
+
+    m_materialBindingSetsSmall[material] = bindingSet;
+    return bindingSet;
+}
+
 static nvrhi::BindingSetItem GetReservedBindingSetItem(uint32_t slot,
     nvrhi::RefCountPtr<nvfeedback::FeedbackTexture> const& texture, nvrhi::ITexture* fallback)
 {
@@ -507,6 +544,7 @@ void NtcForwardShadingPass::ResetBindingCache()
 {
     m_materialBindingSets.clear();
     m_materialBindingSetsFloat16.clear();
+    m_materialBindingSetsSmall.clear();
     m_materialBindingSetsCoopVec.clear();
     m_materialBindingSetsFeedback.clear();
     m_legacyMaterialBindingCache->Clear();
@@ -542,7 +580,8 @@ donut::engine::ViewType::Enum NtcForwardShadingPass::GetSupportedViewTypes() con
 }
 
 void NtcForwardShadingPass::PreparePass(Context& context, nvrhi::ICommandList* commandList, uint32_t frameIndex,
-    bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold)
+    bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold,
+    bool reducedOutput)
 {
     NtcForwardShadingPassConstants passConstants {};
     passConstants.frameIndex = frameIndex;
@@ -553,6 +592,7 @@ void NtcForwardShadingPass::PreparePass(Context& context, nvrhi::ICommandList* c
     context.keyTemplate.ntcMode = ntcMode;
     context.keyTemplate.mathMode = mathMode;
     context.keyTemplate.useSTF = useSTF;
+    context.keyTemplate.reducedOutput = reducedOutput;
 }
 
 void NtcForwardShadingPass::SetupView(
@@ -592,9 +632,11 @@ bool NtcForwardShadingPass::SetupMaterial(
     bool useFloat16 = key.ntcMode == NtcMode::InferenceOnSample
         && key.mathMode == InferenceMathMode::DP4AEmuFloat16
         && ntcMaterial->hasFloat16Weights;
+    bool useSmall = useFloat16 && ntcMaterial->hasSmallWeights;
 
     key.weightType = useCoopVec ? ntcMaterial->weightTypeCoopVec : ntcMaterial->weightType;
     key.useNtcMaterial = key.ntcMode == NtcMode::InferenceOnSample && ntcMaterial->ntcConstantBuffer != nullptr;
+    key.useSmallModel = useSmall;
 
     nvrhi::IBindingSet* materialBindingSet = nullptr;
     switch(key.ntcMode)
@@ -602,6 +644,8 @@ bool NtcForwardShadingPass::SetupMaterial(
         case NtcMode::InferenceOnSample:
             if (useCoopVec)
                 materialBindingSet = GetOrCreateMaterialBindingSetCoopVec(ntcMaterial);
+            else if (useSmall)
+                materialBindingSet = GetOrCreateMaterialBindingSetSmall(ntcMaterial);
             else if (useFloat16)
                 materialBindingSet = GetOrCreateMaterialBindingSetFloat16(ntcMaterial);
             else

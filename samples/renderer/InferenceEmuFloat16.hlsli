@@ -35,7 +35,7 @@ static const uint FP16_LAYER1_OFFSET = FP16_LAYER0_OFFSET + FP16_LAYER_SIZE_0;
 static const uint FP16_LAYER2_OFFSET = FP16_LAYER1_OFFSET + FP16_LAYER_SIZE_1;
 static const uint FP16_LAYER3_OFFSET = FP16_LAYER2_OFFSET + FP16_LAYER_SIZE_2;
 
-template<int IN, int OUT, bool OUTPUT_LAYER>
+template<int IN, int OUT, bool OUTPUT_LAYER, int EVAL_COLS = OUT>
 void NtcEvaluateLayerFloat16(
     ByteAddressBuffer weightBuffer,
     uint layerOffset,
@@ -47,7 +47,7 @@ void NtcEvaluateLayerFloat16(
     uint weightBase = layerOffset + OUT * 4;
 
     [loop]
-    for (uint col = 0; col < OUT; col++)
+    for (uint col = 0; col < EVAL_COLS; col++)
     {
         float16_t acc = float16_t(asfloat(weightBuffer.Load(biasBase + col * 4)));
         uint colBase = weightBase + col * IN * 2;
@@ -71,6 +71,12 @@ void NtcEvaluateLayerFloat16(
         outputArray[col] = acc;
     }
 }
+
+#if REDUCED_OUTPUT
+#define NTC_FP16_OUTPUT_COLUMNS 12
+#else
+#define NTC_FP16_OUTPUT_COLUMNS NTC_MLP_OUTPUT_CHANNELS
+#endif
 
 bool NtcSampleTextureSet_EmuFloat16(
     NtcTextureSetConstants desc,
@@ -115,18 +121,18 @@ bool NtcSampleTextureSet_EmuFloat16(
         hiddenOutput1, hiddenOutput2);
 
     float16_t networkOutputs[NTC_MLP_OUTPUT_CHANNELS];
-    NtcEvaluateLayerFloat16<NTC_MLP_HIDDEN2_CHANNELS, NTC_MLP_OUTPUT_CHANNELS, true>(
+    NtcEvaluateLayerFloat16<NTC_MLP_HIDDEN2_CHANNELS, NTC_MLP_OUTPUT_CHANNELS, true, NTC_FP16_OUTPUT_COLUMNS>(
         weightsBuffer, weightsOffset + FP16_LAYER3_OFFSET,
         hiddenOutput2, networkOutputs);
 #else
     float16_t networkOutputs[NTC_MLP_OUTPUT_CHANNELS];
-    NtcEvaluateLayerFloat16<NTC_MLP_HIDDEN1_CHANNELS, NTC_MLP_OUTPUT_CHANNELS, true>(
+    NtcEvaluateLayerFloat16<NTC_MLP_HIDDEN1_CHANNELS, NTC_MLP_OUTPUT_CHANNELS, true, NTC_FP16_OUTPUT_COLUMNS>(
         weightsBuffer, weightsOffset + FP16_LAYER2_OFFSET,
         hiddenOutput1, networkOutputs);
 #endif
 
     [unroll]
-    for (int ch = 0; ch < NTC_MLP_OUTPUT_CHANNELS; ++ch)
+    for (int ch = 0; ch < NTC_FP16_OUTPUT_COLUMNS; ++ch)
     {
         outputs[ch] = float(networkOutputs[ch]);
         if (convertToLinearColorSpace)

@@ -74,11 +74,13 @@ include(${CMAKE_SOURCE_DIR}/external/donut/compileshaders.cmake)
 set(shader_sources
     ForwardShadingCommon.hlsli
     InferenceEmuFloat16.hlsli
+    InferenceEmuFloat16Small.hlsli
     LegacyForwardShadingPass.hlsl
     NtcForwardShadingPass_CoopVec.slang
     NtcForwardShadingPass.hlsl
     NtcForwardShadingPass_DP4AEmu.hlsl
     NtcForwardShadingPass_EmuFloat16.hlsl
+    NtcForwardShadingPass_EmuFloat16Small.hlsl
     ForwardShadingPassFeedback.hlsl
 )
 
@@ -88,6 +90,7 @@ set(shader_outputs
     NtcForwardShadingPass
     NtcForwardShadingPass_DP4AEmu
     NtcForwardShadingPass_EmuFloat16
+    NtcForwardShadingPass_EmuFloat16Small
     LegacyForwardShadingPass
     ForwardShadingPassFeedback)
 
