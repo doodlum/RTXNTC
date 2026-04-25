@@ -22,6 +22,8 @@
 #if NTC_WITH_DX12
     #include "compiled_shaders/NtcForwardShadingPass_CoopVec.dxil.h"
     #include "compiled_shaders/NtcForwardShadingPass.dxil.h"
+    #include "compiled_shaders/NtcForwardShadingPass_DP4AEmu.dxil.h"
+    #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16.dxil.h"
     #include "compiled_shaders/LegacyForwardShadingPass.dxil.h"
     #include "compiled_shaders/ForwardShadingPassFeedback.dxil.h"
     // This shader comes from Donut - see CMakeLists.txt that adds an include path to .../donut/shaders
@@ -31,6 +33,8 @@
 #if NTC_WITH_VULKAN
     #include "compiled_shaders/NtcForwardShadingPass_CoopVec.spirv.h"
     #include "compiled_shaders/NtcForwardShadingPass.spirv.h"
+    #include "compiled_shaders/NtcForwardShadingPass_DP4AEmu.spirv.h"
+    #include "compiled_shaders/NtcForwardShadingPass_EmuFloat16.spirv.h"
     #include "compiled_shaders/LegacyForwardShadingPass.spirv.h"
     // Comes from Donut, same as forward_vs_buffer_loads.dxil.h above
     #include "compiled_shaders/passes/forward_vs_buffer_loads.spirv.h"
@@ -67,10 +71,6 @@ nvrhi::ShaderHandle NtcForwardShadingPass::GetOrCreatePixelShader(PipelineKey ke
         key.domain == donut::engine::MaterialDomain::AlphaTested && !key.hasDepthPrepass ||
         key.domain == donut::engine::MaterialDomain::TransmissiveAlphaTested;
     
-    ntc::InferenceWeightType weightType = ntc::InferenceWeightType(key.weightType);
-    bool const useCoopVec = weightType == ntc::InferenceWeightType::CoopVecFP8;
-
-
     std::vector<donut::engine::ShaderMacro> defines;
     defines.push_back({ "TRANSMISSIVE_MATERIAL", transmissiveMaterial ? "1": "0" });
     defines.push_back({ "ENABLE_ALPHA_TEST", alphaTestedMaterial ? "1" : "0" });
@@ -81,17 +81,28 @@ nvrhi::ShaderHandle NtcForwardShadingPass::GetOrCreatePixelShader(PipelineKey ke
         case NtcMode::InferenceOnSample:
             defines.push_back({ "USE_NTC_MATERIAL", key.useNtcMaterial ? "1" : "0" });
 
-            if (useCoopVec)
+            switch (key.mathMode)
             {
-                pixelShader = m_shaderFactory->CreateStaticPlatformShader(
-                    DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_CoopVec),
-                    &defines, nvrhi::ShaderType::Pixel);
-            }
-            else
-            {
-                pixelShader = m_shaderFactory->CreateStaticPlatformShader(
-                    DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass),
-                    &defines, nvrhi::ShaderType::Pixel);
+                case InferenceMathMode::CoopVec:
+                    pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                        DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_CoopVec),
+                        &defines, nvrhi::ShaderType::Pixel);
+                    break;
+                case InferenceMathMode::DP4AEmulated:
+                    pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                        DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_DP4AEmu),
+                        &defines, nvrhi::ShaderType::Pixel);
+                    break;
+                case InferenceMathMode::DP4AEmuFloat16:
+                    pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                        DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass_EmuFloat16),
+                        &defines, nvrhi::ShaderType::Pixel);
+                    break;
+                default: // DP4A
+                    pixelShader = m_shaderFactory->CreateStaticPlatformShader(
+                        DONUT_MAKE_PLATFORM_SHADER(g_NtcForwardShadingPass),
+                        &defines, nvrhi::ShaderType::Pixel);
+                    break;
             }
             break;
 
@@ -245,6 +256,56 @@ nvrhi::BindingSetHandle NtcForwardShadingPass::GetOrCreateMaterialBindingSet(Ntc
     }
 
     m_materialBindingSets[material] = bindingSet;
+    return bindingSet;
+}
+
+nvrhi::BindingSetHandle NtcForwardShadingPass::GetOrCreateMaterialBindingSetCoopVec(NtcMaterial const* material)
+{
+    auto found = m_materialBindingSetsCoopVec.find(material);
+    if (found != m_materialBindingSetsCoopVec.end())
+        return found->second;
+
+    nvrhi::BindingSetDesc bindingSetDesc;
+    nvrhi::BindingSetHandle bindingSet;
+    bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_MATERIAL_CONSTANTS, material->materialConstants));
+    if (material->ntcConstantBufferCoopVec)
+    {
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_NTC_MATERIAL_CONSTANTS, material->ntcConstantBufferCoopVec));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(FORWARD_BINDING_NTC_LATENTS_TEXTURE, material->ntcLatentsTexture));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::RawBuffer_SRV(FORWARD_BINDING_NTC_WEIGHTS_BUFFER, material->ntcWeightsBufferCoopVec));
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_materialBindingLayout);
+    }
+    else
+    {
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_emptyMaterialBindingLayout);
+    }
+
+    m_materialBindingSetsCoopVec[material] = bindingSet;
+    return bindingSet;
+}
+
+nvrhi::BindingSetHandle NtcForwardShadingPass::GetOrCreateMaterialBindingSetFloat16(NtcMaterial const* material)
+{
+    auto found = m_materialBindingSetsFloat16.find(material);
+    if (found != m_materialBindingSetsFloat16.end())
+        return found->second;
+
+    nvrhi::BindingSetDesc bindingSetDesc;
+    nvrhi::BindingSetHandle bindingSet;
+    bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_MATERIAL_CONSTANTS, material->materialConstants));
+    if (material->ntcConstantBuffer && material->ntcWeightsBufferFloat16)
+    {
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(FORWARD_BINDING_NTC_MATERIAL_CONSTANTS, material->ntcConstantBuffer));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(FORWARD_BINDING_NTC_LATENTS_TEXTURE, material->ntcLatentsTexture));
+        bindingSetDesc.addItem(nvrhi::BindingSetItem::RawBuffer_SRV(FORWARD_BINDING_NTC_WEIGHTS_BUFFER, material->ntcWeightsBufferFloat16));
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_materialBindingLayout);
+    }
+    else
+    {
+        bindingSet = m_device->createBindingSet(bindingSetDesc, m_emptyMaterialBindingLayout);
+    }
+
+    m_materialBindingSetsFloat16[material] = bindingSet;
     return bindingSet;
 }
 
@@ -445,6 +506,8 @@ bool NtcForwardShadingPass::Init()
 void NtcForwardShadingPass::ResetBindingCache()
 {
     m_materialBindingSets.clear();
+    m_materialBindingSetsFloat16.clear();
+    m_materialBindingSetsCoopVec.clear();
     m_materialBindingSetsFeedback.clear();
     m_legacyMaterialBindingCache->Clear();
 }
@@ -479,7 +542,7 @@ donut::engine::ViewType::Enum NtcForwardShadingPass::GetSupportedViewTypes() con
 }
 
 void NtcForwardShadingPass::PreparePass(Context& context, nvrhi::ICommandList* commandList, uint32_t frameIndex,
-    bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, float feedbackThreshold)
+    bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold)
 {
     NtcForwardShadingPassConstants passConstants {};
     passConstants.frameIndex = frameIndex;
@@ -488,6 +551,7 @@ void NtcForwardShadingPass::PreparePass(Context& context, nvrhi::ICommandList* c
     commandList->writeBuffer(m_passConstants, &passConstants, sizeof(passConstants));
     context.keyTemplate.hasDepthPrepass = hasDepthPrepass;
     context.keyTemplate.ntcMode = ntcMode;
+    context.keyTemplate.mathMode = mathMode;
     context.keyTemplate.useSTF = useSTF;
 }
 
@@ -521,14 +585,27 @@ bool NtcForwardShadingPass::SetupMaterial(
     PipelineKey key = context.keyTemplate;
     key.cullMode = cullMode;
     key.domain = material->domain;
-    key.weightType = ntcMaterial->weightType;
+
+    bool useCoopVec = key.ntcMode == NtcMode::InferenceOnSample
+        && key.mathMode == InferenceMathMode::CoopVec
+        && ntcMaterial->hasCoopVecWeights;
+    bool useFloat16 = key.ntcMode == NtcMode::InferenceOnSample
+        && key.mathMode == InferenceMathMode::DP4AEmuFloat16
+        && ntcMaterial->hasFloat16Weights;
+
+    key.weightType = useCoopVec ? ntcMaterial->weightTypeCoopVec : ntcMaterial->weightType;
     key.useNtcMaterial = key.ntcMode == NtcMode::InferenceOnSample && ntcMaterial->ntcConstantBuffer != nullptr;
 
     nvrhi::IBindingSet* materialBindingSet = nullptr;
     switch(key.ntcMode)
     {
         case NtcMode::InferenceOnSample:
-            materialBindingSet = GetOrCreateMaterialBindingSet(ntcMaterial);
+            if (useCoopVec)
+                materialBindingSet = GetOrCreateMaterialBindingSetCoopVec(ntcMaterial);
+            else if (useFloat16)
+                materialBindingSet = GetOrCreateMaterialBindingSetFloat16(ntcMaterial);
+            else
+                materialBindingSet = GetOrCreateMaterialBindingSet(ntcMaterial);
             break;
 
         case NtcMode::InferenceOnLoad:

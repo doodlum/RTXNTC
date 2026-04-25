@@ -14,7 +14,7 @@ project(
     LANGUAGES CXX
 )
 
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit QUIET)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,7 +30,10 @@ set_target_properties(ntc-explorer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${NTC_BINARY_DIR}"
 )
 
-target_link_libraries(ntc-explorer PRIVATE CUDA::cudart_static libntc argparse donut_render donut_app donut_engine)
+target_link_libraries(ntc-explorer PRIVATE libntc argparse donut_render donut_app donut_engine)
+if (CUDAToolkit_FOUND)
+    target_link_libraries(ntc-explorer PRIVATE CUDA::cudart_static)
+endif()
 target_link_libraries(ntc-explorer PRIVATE ntc-utils)
 
 target_sources(ntc-explorer PRIVATE 

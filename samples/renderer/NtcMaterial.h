@@ -49,8 +49,14 @@ struct NtcMaterial : public donut::engine::Material
 {
     nvrhi::BufferHandle ntcConstantBuffer;
     nvrhi::BufferHandle ntcWeightsBuffer;
+    nvrhi::BufferHandle ntcWeightsBufferFloat16;
+    nvrhi::BufferHandle ntcConstantBufferCoopVec;
+    nvrhi::BufferHandle ntcWeightsBufferCoopVec;
     nvrhi::TextureHandle ntcLatentsTexture;
     int weightType = 0;
+    int weightTypeCoopVec = 0;
+    bool hasCoopVecWeights = false;
+    bool hasFloat16Weights = false;
     size_t transcodedMemorySize = 0;
     size_t ntcMemorySize = 0;
 

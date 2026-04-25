@@ -70,6 +70,10 @@ struct
     bool enableGpuDeflate = false;
     bool enableDLSS = true;
     int adapterIndex = -1;
+    bool benchmark = false;
+    int benchmarkFrames = 200;
+    int benchmarkWarmup = 50;
+    const char* benchmarkOutput = nullptr;
 } g_options;
 
 bool ProcessCommandLine(int argc, const char** argv)
@@ -93,6 +97,10 @@ bool ProcessCommandLine(int argc, const char** argv)
         OPT_BOOLEAN(0, "dlss", &g_options.enableDLSS, "Enable DLSS (default on, use --no-dlss)"),
         OPT_INTEGER(0, "adapter", &g_options.adapterIndex, "Index of the graphics adapter to use (use ntc-cli.exe --dx12|vk --listAdapters to find out)"),
         OPT_STRING(0, "materialDir", &g_options.materialDir, "Subdirectory near the scene file where NTC materials are located"),
+        OPT_BOOLEAN(0, "benchmark", &g_options.benchmark, "Run performance benchmark and exit"),
+        OPT_INTEGER(0, "benchmarkFrames", &g_options.benchmarkFrames, "Number of frames to measure per mode (default 200)"),
+        OPT_INTEGER(0, "benchmarkWarmup", &g_options.benchmarkWarmup, "Number of warmup frames per mode (default 50)"),
+        OPT_STRING(0, "benchmarkOutput", &g_options.benchmarkOutput, "CSV output file for benchmark results"),
         OPT_END()
     };
 
@@ -281,6 +289,7 @@ private:
     bool m_useSTF = true;
     int m_stfFilterMode = STF_FILTER_TYPE_CUBIC;
     NtcMode m_ntcMode = NtcMode::InferenceOnSample;
+    InferenceMathMode m_mathMode = InferenceMathMode::DP4A;
     std::string m_screenshotFileName;
     bool m_screenshotWithUI = true;
     bool m_useDepthPrepass = true;
@@ -292,6 +301,26 @@ private:
     size_t m_referenceTextureMemorySize = 0;
 
     Profiler m_profiler;
+
+    enum class BenchmarkPhase { Idle, Warmup, Measuring, Done };
+    struct BenchmarkConfig
+    {
+        InferenceMathMode mathMode;
+        bool depthPrepass;
+        std::string name;
+    };
+    struct BenchmarkModeResult
+    {
+        std::string modeName;
+        std::vector<float> frameTimes;
+        std::vector<float> renderTimes;
+        std::vector<float> prePassTimes;
+    };
+    BenchmarkPhase m_benchmarkPhase = BenchmarkPhase::Idle;
+    int m_benchmarkFrameCounter = 0;
+    size_t m_benchmarkModeIndex = 0;
+    std::vector<BenchmarkConfig> m_benchmarkConfigs;
+    std::vector<BenchmarkModeResult> m_benchmarkResults;
 
 public:
     NtcSceneRenderer(app::DeviceManager *deviceManager)
@@ -569,9 +598,225 @@ public:
         m_primaryFont = CreateFontFromMemoryCompressed(pFontData, fontSize, 16.f);
         m_largerFont = CreateFontFromMemoryCompressed(pFontData, fontSize, 22.f);
 
+        if (g_options.benchmark)
+            StartBenchmark();
+
         return true;
     }
-    
+
+    void StartBenchmark()
+    {
+        m_ntcMode = NtcMode::InferenceOnSample;
+        m_enableVsync = false;
+        GetDeviceManager()->SetVsyncEnabled(false);
+        m_aaMode = AntiAliasingMode::Off;
+
+        bool hasCoopVec = m_materialLoader && m_materialLoader->IsCooperativeVectorSupported();
+
+        m_benchmarkConfigs.clear();
+        m_benchmarkConfigs.push_back({ InferenceMathMode::DP4A, true, "DP4A" });
+        m_benchmarkConfigs.push_back({ InferenceMathMode::DP4AEmulated, true, "Emu_Baseline" });
+        m_benchmarkConfigs.push_back({ InferenceMathMode::DP4AEmuFloat16, true, "Emu_Float16" });
+        if (hasCoopVec)
+        {
+            m_benchmarkConfigs.push_back({ InferenceMathMode::CoopVec, true, "CoopVec" });
+            m_benchmarkConfigs.push_back({ InferenceMathMode::CoopVec, false, "CoopVec_NoPrepass" });
+        }
+
+        m_benchmarkResults.clear();
+        m_benchmarkModeIndex = 0;
+        m_benchmarkFrameCounter = 0;
+        m_benchmarkPhase = BenchmarkPhase::Warmup;
+        ApplyBenchmarkConfig(m_benchmarkConfigs[0]);
+
+        log::info("Benchmark started: %d warmup + %d measurement frames per config",
+            g_options.benchmarkWarmup, g_options.benchmarkFrames);
+        log::info("Testing %zu configurations", m_benchmarkConfigs.size());
+    }
+
+    void ApplyBenchmarkConfig(BenchmarkConfig const& config)
+    {
+        m_mathMode = config.mathMode;
+        m_useDepthPrepass = config.depthPrepass;
+    }
+
+    static const char* MathModeToString(InferenceMathMode mode)
+    {
+        switch (mode)
+        {
+        case InferenceMathMode::DP4A: return "DP4A";
+        case InferenceMathMode::CoopVec: return "CoopVec";
+        case InferenceMathMode::DP4AEmulated: return "DP4A_Emulated";
+        case InferenceMathMode::DP4AEmuFloat16: return "Emu_Float16";
+        default: return "Unknown";
+        }
+    }
+
+    void BenchmarkTick(float frameTime)
+    {
+        if (m_benchmarkPhase == BenchmarkPhase::Idle || m_benchmarkPhase == BenchmarkPhase::Done)
+            return;
+
+        m_benchmarkFrameCounter++;
+
+        if (m_benchmarkPhase == BenchmarkPhase::Warmup)
+        {
+            if (m_benchmarkFrameCounter >= g_options.benchmarkWarmup)
+            {
+                m_benchmarkPhase = BenchmarkPhase::Measuring;
+                m_benchmarkFrameCounter = 0;
+                m_renderPassTimer.clearHistory();
+                m_prePassTimer.clearHistory();
+
+                BenchmarkModeResult result;
+                result.modeName = m_benchmarkConfigs[m_benchmarkModeIndex].name;
+                m_benchmarkResults.push_back(result);
+
+                log::info("Measuring %s...", result.modeName.c_str());
+            }
+            return;
+        }
+
+        BenchmarkModeResult& current = m_benchmarkResults.back();
+        current.frameTimes.push_back(frameTime);
+        auto renderTime = m_renderPassTimer.getLatestAvailableTime();
+        if (renderTime.has_value())
+            current.renderTimes.push_back(renderTime.value());
+        auto prePassTime = m_prePassTimer.getLatestAvailableTime();
+        if (prePassTime.has_value())
+            current.prePassTimes.push_back(prePassTime.value());
+
+        if (m_benchmarkFrameCounter >= g_options.benchmarkFrames)
+        {
+            m_benchmarkModeIndex++;
+            if (m_benchmarkModeIndex < m_benchmarkConfigs.size())
+            {
+                ApplyBenchmarkConfig(m_benchmarkConfigs[m_benchmarkModeIndex]);
+                m_benchmarkPhase = BenchmarkPhase::Warmup;
+                m_benchmarkFrameCounter = 0;
+                m_renderPassTimer.clearHistory();
+                m_prePassTimer.clearHistory();
+                m_ntcForwardShadingPass->ResetBindingCache();
+                log::info("Warming up %s...", m_benchmarkConfigs[m_benchmarkModeIndex].name.c_str());
+            }
+            else
+            {
+                m_benchmarkPhase = BenchmarkPhase::Done;
+                PrintBenchmarkResults();
+                glfwSetWindowShouldClose(GetDeviceManager()->GetWindow(), GLFW_TRUE);
+            }
+        }
+    }
+
+    void PrintBenchmarkResults()
+    {
+        log::info("========== BENCHMARK RESULTS ==========");
+        log::info("Scene: %s", g_options.scenePath.c_str());
+        log::info("GPU: %s", GetDeviceManager()->GetRendererString());
+        log::info("Resolution: %dx%d", GetDeviceManager()->GetDeviceParams().backBufferWidth,
+            GetDeviceManager()->GetDeviceParams().backBufferHeight);
+        log::info("Frames per config: %d (warmup: %d)", g_options.benchmarkFrames, g_options.benchmarkWarmup);
+        log::info("----------------------------------------");
+
+        auto computeStats = [](std::vector<float> const& data, float& avg, float& minVal, float& maxVal, float& p50, float& p95)
+        {
+            if (data.empty()) { avg = minVal = maxVal = p50 = p95 = 0; return; }
+            std::vector<float> sorted = data;
+            std::sort(sorted.begin(), sorted.end());
+            float sum = 0;
+            for (float v : sorted) sum += v;
+            avg = sum / (float)sorted.size();
+            minVal = sorted.front();
+            maxVal = sorted.back();
+            p50 = sorted[sorted.size() / 2];
+            p95 = sorted[std::min(sorted.size() - 1, (size_t)(sorted.size() * 0.95f))];
+        };
+
+        for (auto const& result : m_benchmarkResults)
+        {
+            if (result.renderTimes.empty() && result.frameTimes.empty())
+                continue;
+
+            float rAvg, rMin, rMax, rP50, rP95;
+            computeStats(result.renderTimes, rAvg, rMin, rMax, rP50, rP95);
+            float fAvg, fMin, fMax, fP50, fP95;
+            computeStats(result.frameTimes, fAvg, fMin, fMax, fP50, fP95);
+            float pAvg, pMin, pMax, pP50, pP95;
+            computeStats(result.prePassTimes, pAvg, pMin, pMax, pP50, pP95);
+
+            log::info("Config: %s", result.modeName.c_str());
+            log::info("  Render Pass (GPU):  avg=%.3f ms  min=%.3f  max=%.3f  p50=%.3f  p95=%.3f",
+                rAvg * 1e3f, rMin * 1e3f, rMax * 1e3f, rP50 * 1e3f, rP95 * 1e3f);
+            if (!result.prePassTimes.empty())
+                log::info("  Depth PrePass:      avg=%.3f ms  min=%.3f  max=%.3f",
+                    pAvg * 1e3f, pMin * 1e3f, pMax * 1e3f);
+            log::info("  Frame Time (CPU):   avg=%.3f ms  min=%.3f  max=%.3f  p50=%.3f  p95=%.3f",
+                fAvg * 1e3f, fMin * 1e3f, fMax * 1e3f, fP50 * 1e3f, fP95 * 1e3f);
+            log::info("  Avg FPS: %.1f", (fAvg > 0) ? 1.0f / fAvg : 0.0f);
+            log::info("  Samples: %zu render, %zu frame", result.renderTimes.size(), result.frameTimes.size());
+        }
+
+        if (m_benchmarkResults.size() >= 2)
+        {
+            float baselineAvg = 0;
+            auto& baseline = m_benchmarkResults[0];
+            if (!baseline.renderTimes.empty())
+            {
+                for (float v : baseline.renderTimes) baselineAvg += v;
+                baselineAvg /= (float)baseline.renderTimes.size();
+            }
+            log::info("----------------------------------------");
+            log::info("Relative render pass time vs %s:", baseline.modeName.c_str());
+            for (size_t i = 1; i < m_benchmarkResults.size(); i++)
+            {
+                auto& other = m_benchmarkResults[i];
+                float otherAvg = 0;
+                if (!other.renderTimes.empty())
+                {
+                    for (float v : other.renderTimes) otherAvg += v;
+                    otherAvg /= (float)other.renderTimes.size();
+                }
+                if (baselineAvg > 0 && otherAvg > 0)
+                {
+                    float ratio = otherAvg / baselineAvg;
+                    log::info("  %s: %.2fx (%.1f%% %s)", other.modeName.c_str(),
+                        ratio, fabs(ratio - 1.0f) * 100.0f,
+                        ratio < 1.0f ? "faster" : "slower");
+                }
+            }
+        }
+
+        log::info("========================================");
+
+        if (g_options.benchmarkOutput)
+            WriteBenchmarkCSV(g_options.benchmarkOutput);
+    }
+
+    void WriteBenchmarkCSV(const char* filename)
+    {
+        FILE* f = fopen(filename, "w");
+        if (!f)
+        {
+            log::error("Failed to open benchmark output file: %s", filename);
+            return;
+        }
+
+        fprintf(f, "config,frame_index,render_time_ms,prepass_time_ms,frame_time_ms\n");
+        for (auto const& result : m_benchmarkResults)
+        {
+            size_t maxFrames = std::max({result.renderTimes.size(), result.frameTimes.size(), result.prePassTimes.size()});
+            for (size_t i = 0; i < maxFrames; i++)
+            {
+                float renderMs = (i < result.renderTimes.size()) ? result.renderTimes[i] * 1e3f : 0;
+                float prePassMs = (i < result.prePassTimes.size()) ? result.prePassTimes[i] * 1e3f : 0;
+                float frameMs = (i < result.frameTimes.size()) ? result.frameTimes[i] * 1e3f : 0;
+                fprintf(f, "%s,%zu,%.4f,%.4f,%.4f\n", result.modeName.c_str(), i, renderMs, prePassMs, frameMs);
+            }
+        }
+        fclose(f);
+        log::info("Benchmark CSV written to: %s", filename);
+    }
+
     void CreateRenderTargets(int width, int height)
     {
         auto textureDesc = nvrhi::TextureDesc()
@@ -691,6 +936,9 @@ public:
         record.transcodingTime = m_transcodingTimer.getLatestAvailableTime().value_or(0.0);
 
         m_profiler.TrimHistory();
+
+        if (g_options.benchmark)
+            BenchmarkTick(fElapsedTimeSeconds);
     }
 
     void BackBufferResizing() override
@@ -749,7 +997,7 @@ public:
             skyParameters.skyColor * skyParameters.brightness,
             skyParameters.groundColor * skyParameters.brightness);
         m_ntcForwardShadingPass->PreparePass(forwardContext, commandList, GetFrameIndex(),
-            m_useSTF, m_stfFilterMode, m_useDepthPrepass, m_ntcMode, m_enableStochasticFeedback ? m_feedbackThreshold : 1.0f);
+            m_useSTF, m_stfFilterMode, m_useDepthPrepass, m_ntcMode, m_mathMode, m_enableStochasticFeedback ? m_feedbackThreshold : 1.0f);
 
         m_renderPassTimer.beginQuery(m_commandList);
 
@@ -1219,6 +1467,27 @@ public:
                     m_ntcMode = NtcMode::InferenceOnLoad;
             }
 
+            if (m_ntcMode == NtcMode::InferenceOnSample)
+            {
+                ImGui::TextUnformatted("Inference Math:");
+                if (ImGui::RadioButton("DP4A", m_mathMode == InferenceMathMode::DP4A))
+                    m_mathMode = InferenceMathMode::DP4A;
+                ImGui::SameLine();
+                bool coopVecSupported = m_materialLoader && m_materialLoader->IsCooperativeVectorSupported();
+                ImGui::BeginDisabled(!coopVecSupported);
+                if (ImGui::RadioButton("CoopVec", m_mathMode == InferenceMathMode::CoopVec))
+                    m_mathMode = InferenceMathMode::CoopVec;
+                ImGui::EndDisabled();
+                if (!coopVecSupported && m_mathMode == InferenceMathMode::CoopVec)
+                    m_mathMode = InferenceMathMode::DP4A;
+                ImGui::SameLine();
+                if (ImGui::RadioButton("DP4A Emu", m_mathMode == InferenceMathMode::DP4AEmulated))
+                    m_mathMode = InferenceMathMode::DP4AEmulated;
+                ImGui::SameLine();
+                if (ImGui::RadioButton("Emu FP16", m_mathMode == InferenceMathMode::DP4AEmuFloat16))
+                    m_mathMode = InferenceMathMode::DP4AEmuFloat16;
+            }
+
             bool effectiveUseSTF = (m_ntcMode == NtcMode::InferenceOnSample) ? true : m_useSTF;
             ImGui::BeginDisabled(m_ntcMode == NtcMode::InferenceOnSample);
             ImGui::Checkbox("Use STF", &effectiveUseSTF);
@@ -1300,9 +1569,35 @@ public:
             ImGui::Checkbox("Include UI", &m_screenshotWithUI);
         }
         ImGui::End();
-        
+
         int windowWidth, windowHeight;
         GetDeviceManager()->GetWindowDimensions(windowWidth, windowHeight);
+
+        if (m_benchmarkPhase != BenchmarkPhase::Idle)
+        {
+            ImGui::SetNextWindowPos(ImVec2(windowWidth * 0.5f, windowHeight * 0.5f), 0, ImVec2(0.5f, 0.5f));
+            if (ImGui::Begin("Benchmark", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
+            {
+                ImGui::PushFont(m_largerFont->GetScaledFont());
+                if (m_benchmarkModeIndex < m_benchmarkConfigs.size())
+                {
+                    auto const& cfg = m_benchmarkConfigs[m_benchmarkModeIndex];
+                    if (m_benchmarkPhase == BenchmarkPhase::Warmup)
+                        ImGui::Text("Warming up: %s (%d/%d)", cfg.name.c_str(),
+                            m_benchmarkFrameCounter, g_options.benchmarkWarmup);
+                    else if (m_benchmarkPhase == BenchmarkPhase::Measuring)
+                        ImGui::Text("Measuring: %s (%d/%d)", cfg.name.c_str(),
+                            m_benchmarkFrameCounter, g_options.benchmarkFrames);
+                }
+                if (m_benchmarkPhase == BenchmarkPhase::Done)
+                    ImGui::TextUnformatted("Benchmark complete!");
+                ImGui::Text("Config %zu / %zu", std::min(m_benchmarkModeIndex + 1, m_benchmarkConfigs.size()),
+                    m_benchmarkConfigs.size());
+                ImGui::PopFont();
+            }
+            ImGui::End();
+        }
+
         ImGui::SetNextWindowPos(ImVec2(windowWidth - fontSize * 0.6f, fontSize * 0.6f), 0, ImVec2(1.f, 0.f));
         if (ImGui::Begin("Profiler", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
         {

@@ -73,9 +73,12 @@ include(${CMAKE_SOURCE_DIR}/external/donut/compileshaders.cmake)
 
 set(shader_sources
     ForwardShadingCommon.hlsli
+    InferenceEmuFloat16.hlsli
     LegacyForwardShadingPass.hlsl
     NtcForwardShadingPass_CoopVec.slang
     NtcForwardShadingPass.hlsl
+    NtcForwardShadingPass_DP4AEmu.hlsl
+    NtcForwardShadingPass_EmuFloat16.hlsl
     ForwardShadingPassFeedback.hlsl
 )
 
@@ -83,6 +86,8 @@ set(shader_output_dir "${CMAKE_CURRENT_BINARY_DIR}/compiled_shaders")
 
 set(shader_outputs
     NtcForwardShadingPass
+    NtcForwardShadingPass_DP4AEmu
+    NtcForwardShadingPass_EmuFloat16
     LegacyForwardShadingPass
     ForwardShadingPassFeedback)
 
@@ -122,7 +127,7 @@ donut_compile_shaders_all_platforms(
     OUTPUT_BASE ${shader_output_dir}
     INCLUDES ${libntc_include_directory} ${libstf_include_directory}
     SHADERMAKE_OPTIONS "--hlsl2021 ${debug_option}"
-    SHADERMAKE_OPTIONS_DXIL "--shaderModel 6_5"
+    SHADERMAKE_OPTIONS_DXIL "--shaderModel 6_5" -X "-enable-16bit-types"
     SHADERMAKE_OPTIONS_SPIRV "--vulkanVersion 1.2"
 )
 

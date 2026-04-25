@@ -12,7 +12,11 @@
 
 #include "ForwardShadingCommon.hlsli"
 
+#ifdef USE_EMU_FLOAT16
+#include "InferenceEmuFloat16.hlsli"
+#else
 #include "libntc/shaders/Inference.hlsli"
+#endif
 
 #define STF_SHADER_STAGE STF_SHADER_STAGE_PIXEL
 #define STF_SHADER_MODEL_MAJOR 6
@@ -71,6 +75,9 @@ MaterialTextureSample SampleNtcMaterial(uint2 pixelPosition, float2 uv)
     float channels[NTC_MLP_OUTPUT_CHANNELS];
 #ifdef USE_COOPVEC
     bool sampleSucceeded = NtcSampleTextureSet_CoopVec_FP8(g_NtcMaterial, t_Latents, s_LatentSampler,
+        t_WeightBuffer, 0, texel, mipLevel, linearizeColorsOnSample, channels);
+#elif defined(USE_EMU_FLOAT16)
+    bool sampleSucceeded = NtcSampleTextureSet_EmuFloat16(g_NtcMaterial, t_Latents, s_LatentSampler,
         t_WeightBuffer, 0, texel, mipLevel, linearizeColorsOnSample, channels);
 #else
     bool sampleSucceeded = NtcSampleTextureSet(g_NtcMaterial, t_Latents, s_LatentSampler,

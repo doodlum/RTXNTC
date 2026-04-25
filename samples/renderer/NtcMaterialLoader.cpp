@@ -13,6 +13,7 @@
 #include "NtcMaterialLoader.h"
 #include "NtcMaterial.h"
 #include "NtcChannelMapping.h"
+#include <libntc/shaders/InferenceConstants.h>
 #include <ntc-utils/BufferLoading.h>
 #include <ntc-utils/GraphicsDecompressionPass.h>
 #include <ntc-utils/GraphicsBlockCompressionPass.h>
@@ -1137,23 +1138,20 @@ static void GetNtcDataSourceAndChannelMap(NtcMaterial const& material,
         CHANNEL_TRANSMISSION);
 }
 
-bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFile, 
-    ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList)
+static bool LoadWeightType(nvrhi::IDevice* device, nvrhi::IBuffer* weightUploadBuffer,
+    ntc::IContext* ntcContext, ntc::ITextureSetMetadata* textureSetMetadata,
+    ntc::InferenceWeightType weightType, NtcMaterial& material, nvrhi::ICommandList* commandList,
+    nvrhi::BufferHandle& outConstantBuffer, nvrhi::BufferHandle& outWeightsBuffer,
+    std::string const& debugSuffix)
 {
-    ntc::InferenceWeightType weightType;
-    if (m_coopVec && textureSetMetadata->IsInferenceWeightTypeSupported(ntc::InferenceWeightType::CoopVecFP8))
-        weightType = ntc::InferenceWeightType::CoopVecFP8;
-    else
-        weightType = ntc::InferenceWeightType::GenericInt8;
-
     ntc::InferenceData inferenceData;
-    ntc::Status ntcStatus = m_ntcContext->MakeInferenceData(textureSetMetadata, weightType,
+    ntc::Status ntcStatus = ntcContext->MakeInferenceData(textureSetMetadata, weightType,
         g_firstLatentMipInTexture, &inferenceData);
 
     if (ntcStatus != ntc::Status::Ok)
     {
-        log::warning("Failed to make inference data for material '%s', error code = %s: %s",
-            material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+        log::warning("Failed to make inference data (%s) for material '%s', error code = %s: %s",
+            debugSuffix.c_str(), material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
         return false;
     }
 
@@ -1164,8 +1162,8 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
 
     if (ntcStatus != ntc::Status::Ok)
     {
-        log::warning("Failed to get inference weights for material '%s', error code = %s: %s",
-            material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+        log::warning("Failed to get inference weights (%s) for material '%s', error code = %s: %s",
+            debugSuffix.c_str(), material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
         return false;
     }
 
@@ -1174,9 +1172,9 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
         .setIsConstantBuffer(true)
         .setInitialState(nvrhi::ResourceStates::ConstantBuffer)
         .setKeepInitialState(true)
-        .setDebugName(material.name + " constants");
-    material.ntcConstantBuffer = m_device->createBuffer(constantBufferDesc);
-    if (!material.ntcConstantBuffer)
+        .setDebugName(material.name + " constants " + debugSuffix);
+    outConstantBuffer = device->createBuffer(constantBufferDesc);
+    if (!outConstantBuffer)
         return false;
 
     nvrhi::BufferDesc weightBufferDesc = nvrhi::BufferDesc()
@@ -1185,11 +1183,192 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
         .setCanHaveUAVs(true)
         .setInitialState(nvrhi::ResourceStates::ShaderResource)
         .setKeepInitialState(true)
-        .setDebugName(material.name + " weights");
-    material.ntcWeightsBuffer = m_device->createBuffer(weightBufferDesc);
-    if (!material.ntcWeightsBuffer)
+        .setDebugName(material.name + " weights " + debugSuffix);
+    outWeightsBuffer = device->createBuffer(weightBufferDesc);
+    if (!outWeightsBuffer)
         return false;
 
+    commandList->open();
+    commandList->writeBuffer(outConstantBuffer, &inferenceData.constants,
+        sizeof(inferenceData.constants));
+
+    if (convertedWeightSize != 0)
+    {
+        assert(weightUploadBuffer->getDesc().byteSize >= weightSize);
+        commandList->writeBuffer(weightUploadBuffer, weightData, weightSize);
+
+        commandList->setBufferState(weightUploadBuffer, nvrhi::ResourceStates::ShaderResource);
+        commandList->setBufferState(outWeightsBuffer, nvrhi::ResourceStates::UnorderedAccess);
+        commandList->commitBarriers();
+
+        bool const isVulkan = device->getGraphicsAPI() == nvrhi::GraphicsAPI::VULKAN;
+        nvrhi::ObjectType const commandListType = isVulkan
+            ? nvrhi::ObjectTypes::VK_CommandBuffer
+            : nvrhi::ObjectTypes::D3D12_GraphicsCommandList;
+        nvrhi::ObjectType const bufferType = isVulkan
+            ? nvrhi::ObjectTypes::VK_Buffer
+            : nvrhi::ObjectTypes::D3D12_Resource;
+
+        void* nativeCommandList = commandList->getNativeObject(commandListType);
+        void* nativeSrcBuffer = weightUploadBuffer->getNativeObject(bufferType);
+        void* nativeDstBuffer = outWeightsBuffer->getNativeObject(bufferType);
+
+        textureSetMetadata->ConvertInferenceWeights(weightType, nativeCommandList,
+            nativeSrcBuffer, 0, nativeDstBuffer, 0);
+    }
+    else
+    {
+        commandList->writeBuffer(outWeightsBuffer, weightData, weightSize);
+    }
+    commandList->close();
+    device->executeCommandList(commandList);
+
+    return true;
+}
+
+struct MlpLayerDims { int inputChannels; int outputChannels; };
+static constexpr MlpLayerDims g_mlpLayers[] = {
+    { NTC_MLP_INPUT_CHANNELS, NTC_MLP_HIDDEN0_CHANNELS },
+    { NTC_MLP_HIDDEN0_CHANNELS, NTC_MLP_HIDDEN1_CHANNELS },
+#if NTC_MLP_LAYERS >= 4
+    { NTC_MLP_HIDDEN1_CHANNELS, NTC_MLP_HIDDEN2_CHANNELS },
+    { NTC_MLP_HIDDEN2_CHANNELS, NTC_MLP_OUTPUT_CHANNELS },
+#else
+    { NTC_MLP_HIDDEN1_CHANNELS, NTC_MLP_OUTPUT_CHANNELS },
+#endif
+};
+
+static uint16_t FloatToHalf(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, 4);
+    uint32_t sign = (bits >> 16) & 0x8000;
+    int32_t exponent = int32_t((bits >> 23) & 0xFF) - 127 + 15;
+    uint32_t mantissa = bits & 0x7FFFFF;
+    if (exponent <= 0) return uint16_t(sign);
+    if (exponent >= 31) return uint16_t(sign | 0x7C00);
+    return uint16_t(sign | (exponent << 10) | (mantissa >> 13));
+}
+
+static bool CreateFloat16WeightBuffer(
+    nvrhi::IDevice* device, ntc::IContext* ntcContext,
+    ntc::ITextureSetMetadata* textureSetMetadata,
+    NtcMaterial& material, nvrhi::ICommandList* commandList)
+{
+    void const* weightData = nullptr;
+    size_t weightSize = 0;
+    size_t convertedWeightSize = 0;
+    ntc::Status s = textureSetMetadata->GetInferenceWeights(
+        ntc::InferenceWeightType::GenericInt8, &weightData, &weightSize, &convertedWeightSize);
+    if (s != ntc::Status::Ok || !weightData || weightSize == 0 || convertedWeightSize != 0)
+        return false;
+
+    ntc::InferenceData inferenceData;
+    s = ntcContext->MakeInferenceData(textureSetMetadata,
+        ntc::InferenceWeightType::GenericInt8, 0, &inferenceData);
+    if (s != ntc::Status::Ok)
+        return false;
+
+    auto const& c = inferenceData.constants;
+    uint8_t const* raw = static_cast<uint8_t const*>(weightData);
+
+    size_t bufSize = 0;
+    for (int layer = 0; layer < NTC_MLP_LAYERS; layer++)
+    {
+        int inCh = g_mlpLayers[layer].inputChannels;
+        int outCh = g_mlpLayers[layer].outputChannels;
+        bufSize += outCh * sizeof(float);
+        bufSize += outCh * inCh * sizeof(uint16_t);
+    }
+
+    std::vector<uint8_t> buf(bufSize);
+    size_t dstByte = 0;
+
+    constexpr float HGELU_INVSTEP = 80.0f;
+    constexpr float HGELU_BIAS = -113.0f;
+
+    for (int layer = 0; layer < NTC_MLP_LAYERS; layer++)
+    {
+        int inCh = g_mlpLayers[layer].inputChannels;
+        int outCh = g_mlpLayers[layer].outputChannels;
+
+        int32_t const* biases = reinterpret_cast<int32_t const*>(raw + c.networkBiasOffsets[layer]);
+        float const* scales = reinterpret_cast<float const*>(raw + c.networkScaleOffsets[layer]);
+        int8_t const* weights = reinterpret_cast<int8_t const*>(raw + c.networkWeightOffsets[layer]);
+
+        float inputScale = (layer > 0) ? HGELU_INVSTEP : 1.0f;
+
+        for (int col = 0; col < outCh; col++)
+        {
+            float biasVal = float(biases[col]) * scales[col];
+            if (layer > 0)
+            {
+                int32_t weightSum = 0;
+                for (int row = 0; row < inCh; row++)
+                    weightSum += weights[col * inCh + row];
+                biasVal += HGELU_BIAS * float(weightSum) * scales[col];
+            }
+            memcpy(buf.data() + dstByte, &biasVal, 4);
+            dstByte += 4;
+        }
+
+        for (int col = 0; col < outCh; col++)
+        {
+            for (int row = 0; row < inCh; row++)
+            {
+                uint16_t h = FloatToHalf(float(weights[col * inCh + row]) * scales[col] * inputScale);
+                memcpy(buf.data() + dstByte, &h, 2);
+                dstByte += 2;
+            }
+        }
+    }
+
+    nvrhi::BufferDesc bufDesc = nvrhi::BufferDesc()
+        .setByteSize(bufSize)
+        .setCanHaveRawViews(true)
+        .setInitialState(nvrhi::ResourceStates::ShaderResource)
+        .setKeepInitialState(true)
+        .setDebugName(material.name + " weights Float16");
+    material.ntcWeightsBufferFloat16 = device->createBuffer(bufDesc);
+    if (!material.ntcWeightsBufferFloat16)
+        return false;
+
+    commandList->open();
+    commandList->writeBuffer(material.ntcWeightsBufferFloat16, buf.data(), bufSize);
+    commandList->close();
+    device->executeCommandList(commandList);
+
+    material.hasFloat16Weights = true;
+    return true;
+}
+
+bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFile,
+    ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList)
+{
+    // Always load GenericInt8 weights (used by DP4A and DP4AEmulated modes)
+    if (!LoadWeightType(m_device, m_weightUploadBuffer, m_ntcContext, textureSetMetadata,
+        ntc::InferenceWeightType::GenericInt8, material, commandList,
+        material.ntcConstantBuffer, material.ntcWeightsBuffer, "GenericInt8"))
+        return false;
+
+    material.weightType = int(ntc::InferenceWeightType::GenericInt8);
+    ++m_weightTypeHistogram[int(ntc::InferenceWeightType::GenericInt8)];
+
+    CreateFloat16WeightBuffer(m_device, m_ntcContext, textureSetMetadata, material, commandList);
+
+    // Also load CoopVecFP8 weights if hardware supports it
+    if (m_coopVec && textureSetMetadata->IsInferenceWeightTypeSupported(ntc::InferenceWeightType::CoopVecFP8))
+    {
+        if (LoadWeightType(m_device, m_weightUploadBuffer, m_ntcContext, textureSetMetadata,
+            ntc::InferenceWeightType::CoopVecFP8, material, commandList,
+            material.ntcConstantBufferCoopVec, material.ntcWeightsBufferCoopVec, "CoopVecFP8"))
+        {
+            material.weightTypeCoopVec = int(ntc::InferenceWeightType::CoopVecFP8);
+            material.hasCoopVecWeights = true;
+        }
+    }
+
+    // Load latent texture (shared between both weight types)
     ntc::LatentTextureDesc const latentTextureDescSrc = textureSetMetadata->GetLatentTextureDesc();
 
     nvrhi::TextureDesc latentTextureDesc = nvrhi::TextureDesc()
@@ -1201,8 +1380,7 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
         .setArraySize(latentTextureDescSrc.arraySize)
         .setMipLevels(std::max(latentTextureDescSrc.mipLevels - g_firstLatentMipInTexture, 1))
         .setInitialState(nvrhi::ResourceStates::Common);
-        // Note: no keepInitialState! See comments in FillTextureLoadingTasksForLatents(...) for more info.
-        
+
     material.ntcLatentsTexture = m_device->createTexture(latentTextureDesc);
     if (!material.ntcLatentsTexture)
         return false;
@@ -1213,45 +1391,10 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
     FillTextureLoadingTasksForLatents(textureSetMetadata, material.ntcLatentsTexture, g_firstLatentMipInTexture, tasks,
         m_gdeflateFeatures && m_gdeflateFeatures->gpuDecompressionSupported, m_device->getGraphicsAPI(),
         compressedBufferSize, decompressedBufferSize);
-    
+
     if (!ExecuteTextureLoadingTasks(m_device, commandList, m_ntcContext, ntcFile, m_gdeflateFeatures.get(), tasks,
         compressedBufferSize, decompressedBufferSize))
         return false;
-
-    commandList->open();
-    commandList->writeBuffer(material.ntcConstantBuffer, &inferenceData.constants,
-        sizeof(inferenceData.constants));
-
-    if (convertedWeightSize != 0)
-    {
-        assert(m_weightUploadBuffer->getDesc().byteSize >= weightSize);
-        commandList->writeBuffer(m_weightUploadBuffer, weightData, weightSize);
-
-        commandList->setBufferState(m_weightUploadBuffer, nvrhi::ResourceStates::ShaderResource);
-        commandList->setBufferState(material.ntcWeightsBuffer, nvrhi::ResourceStates::UnorderedAccess);
-        commandList->commitBarriers();
-
-        bool const isVulkan = m_device->getGraphicsAPI() == nvrhi::GraphicsAPI::VULKAN;
-        nvrhi::ObjectType const commandListType = isVulkan
-            ? nvrhi::ObjectTypes::VK_CommandBuffer
-            : nvrhi::ObjectTypes::D3D12_GraphicsCommandList;
-        nvrhi::ObjectType const bufferType = isVulkan
-            ? nvrhi::ObjectTypes::VK_Buffer
-            : nvrhi::ObjectTypes::D3D12_Resource;
-
-        void* nativeCommandList = commandList->getNativeObject(commandListType);
-        void* nativeSrcBuffer = m_weightUploadBuffer->getNativeObject(bufferType);
-        void* nativeDstBuffer = material.ntcWeightsBuffer->getNativeObject(bufferType);
-
-        textureSetMetadata->ConvertInferenceWeights(weightType, nativeCommandList,
-            nativeSrcBuffer, 0, nativeDstBuffer, 0);
-    }
-    else
-    {
-        commandList->writeBuffer(material.ntcWeightsBuffer, weightData, weightSize);
-    }
-    commandList->close();
-    m_device->executeCommandList(commandList);
 
     if (material.baseOrDiffuseTexture)
         material.baseOrDiffuseTexture->texture = m_dummyTexture->texture;
@@ -1271,9 +1414,13 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
     size_t const latentsTextureSize = m_device->getTextureMemoryRequirements(material.ntcLatentsTexture).size;
 
     material.ntcMemorySize = constantBufferSize + weightsBufferSize + latentsTextureSize;
-    
-    material.weightType = int(weightType);
-    ++m_weightTypeHistogram[int(weightType)];
+    if (material.hasFloat16Weights)
+        material.ntcMemorySize += m_device->getBufferMemoryRequirements(material.ntcWeightsBufferFloat16).size;
+    if (material.hasCoopVecWeights)
+    {
+        material.ntcMemorySize += m_device->getBufferMemoryRequirements(material.ntcConstantBufferCoopVec).size;
+        material.ntcMemorySize += m_device->getBufferMemoryRequirements(material.ntcWeightsBufferCoopVec).size;
+    }
 
     return true;
 }
@@ -1356,8 +1503,14 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
             // but not the entire material: some flags or parameters might be different.
             ntcMaterial->ntcConstantBuffer = previouslyLoadedMaterial->ntcConstantBuffer;
             ntcMaterial->ntcWeightsBuffer = previouslyLoadedMaterial->ntcWeightsBuffer;
+            ntcMaterial->ntcWeightsBufferFloat16 = previouslyLoadedMaterial->ntcWeightsBufferFloat16;
+            ntcMaterial->ntcConstantBufferCoopVec = previouslyLoadedMaterial->ntcConstantBufferCoopVec;
+            ntcMaterial->ntcWeightsBufferCoopVec = previouslyLoadedMaterial->ntcWeightsBufferCoopVec;
             ntcMaterial->ntcLatentsTexture = previouslyLoadedMaterial->ntcLatentsTexture;
             ntcMaterial->weightType = previouslyLoadedMaterial->weightType;
+            ntcMaterial->weightTypeCoopVec = previouslyLoadedMaterial->weightTypeCoopVec;
+            ntcMaterial->hasCoopVecWeights = previouslyLoadedMaterial->hasCoopVecWeights;
+            ntcMaterial->hasFloat16Weights = previouslyLoadedMaterial->hasFloat16Weights;
             ntcMaterial->baseOrDiffuseTexture = previouslyLoadedMaterial->baseOrDiffuseTexture;
             ntcMaterial->metalRoughOrSpecularTexture = previouslyLoadedMaterial->metalRoughOrSpecularTexture;
             ntcMaterial->normalTexture = previouslyLoadedMaterial->normalTexture;

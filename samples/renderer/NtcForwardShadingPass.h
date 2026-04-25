@@ -21,12 +21,21 @@ enum class NtcMode
     InferenceOnFeedback
 };
 
+enum class InferenceMathMode
+{
+    DP4A,                       // Hardware dot4add_i8packed
+    CoopVec,                    // Cooperative vectors (FP8)
+    DP4AEmulated,               // Software-emulated dot4add_i8packed
+    DP4AEmuFloat16              // Pre-scaled float16 weights + native FP16 math
+};
+
 class NtcForwardShadingPass : public donut::render::IGeometryPass
 {
 protected:
     struct PipelineKey
     {
         int weightType = 0;
+        InferenceMathMode mathMode = InferenceMathMode::DP4A;
         donut::engine::MaterialDomain domain = donut::engine::MaterialDomain::Opaque;
         nvrhi::RasterCullMode cullMode = nvrhi::RasterCullMode::Back;
         bool frontCounterClockwise = false;
@@ -39,6 +48,7 @@ protected:
         bool operator==(PipelineKey const& other) const
         {
             return weightType == other.weightType &&
+                   mathMode == other.mathMode &&
                    domain == other.domain &&
                    cullMode == other.cullMode &&
                    frontCounterClockwise == other.frontCounterClockwise &&
@@ -61,6 +71,7 @@ protected:
         {
             size_t hash = 0;
             nvrhi::hash_combine(hash, s.weightType);
+            nvrhi::hash_combine(hash, uint32_t(s.mathMode));
             nvrhi::hash_combine(hash, s.domain);
             nvrhi::hash_combine(hash, s.cullMode);
             nvrhi::hash_combine(hash, s.frontCounterClockwise);
@@ -92,6 +103,8 @@ protected:
     nvrhi::BindingLayoutHandle m_materialBindingLayoutFeedback;
     nvrhi::BindingLayoutHandle m_inputBindingLayout;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSets;
+    std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsFloat16;
+    std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsCoopVec;
     std::unordered_map<NtcMaterial const*, nvrhi::BindingSetHandle> m_materialBindingSetsFeedback;
     std::unordered_map<const donut::engine::BufferGroup*, nvrhi::BindingSetHandle> m_inputBindingSets;
 
@@ -103,6 +116,8 @@ protected:
     nvrhi::ShaderHandle GetOrCreatePixelShader(PipelineKey key);
     nvrhi::GraphicsPipelineHandle GetOrCreatePipeline(PipelineKey key, nvrhi::IFramebuffer* framebuffer);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSet(NtcMaterial const* material);
+    nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetFloat16(NtcMaterial const* material);
+    nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetCoopVec(NtcMaterial const* material);
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSetFeedback(NtcMaterial const* material);
     nvrhi::BindingSetHandle CreateInputBindingSet(const donut::engine::BufferGroup* bufferGroup);
     nvrhi::BindingSetHandle GetOrCreateInputBindingSet(const donut::engine::BufferGroup* bufferGroup);
@@ -140,7 +155,7 @@ public:
         dm::float3 ambientColorBottom);
 
     void PreparePass(Context& context, nvrhi::ICommandList* commandList, uint32_t frameIndex,
-        bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, float feedbackThreshold);
+        bool useSTF, int stfFilterMode, bool hasDepthPrepass, NtcMode ntcMode, InferenceMathMode mathMode, float feedbackThreshold);
 
     // IGeometryPass implementation
 
